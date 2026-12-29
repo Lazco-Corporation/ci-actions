@@ -106,14 +106,14 @@ if [ -n "$wanted" ] && [ "$wanted" != "$pkg_version" ]; then
     "FAILED - package.json says \`${pkg_version}\`, release asks for \`${wanted}\`"
 fi
 
-if ! printf '%s' "$pkg_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$'; then
+if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([.+-][0-9A-Za-z.+-]+)?$' <<< "$pkg_version"; then
   fail "npm publish failed" \
     "'${pkg_version}' in ${manifest} is not a semver - fix the version field" \
     "FAILED - \`${pkg_version}\` is not a semver"
 fi
 
 is_prerelease=false
-if printf '%s' "$pkg_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-'; then
+if grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-' <<< "$pkg_version"; then
   is_prerelease=true
 fi
 if [ "$is_prerelease" = true ] && [ "$DIST_TAG" = "latest" ]; then
@@ -304,7 +304,7 @@ echo "result=published" >> "$GITHUB_OUTPUT"
 
 # Read the dist-tag endpoint, not `npm view`. `npm view` needs the full
 # packument, which is the last thing to propagate after a first publish and can
-# lag for minutes. The dist-tag endpoint is authoritative and updates at once.
+# lag for minutes. The dist-tag can also lag while npm scans the package.
 #
 # The read carries the publish token. A private package, which is every package
 # on GitHub Packages from a private repo, answers an anonymous read with 401, so
@@ -323,30 +323,36 @@ read_dist_tag() {
     | jq -r --arg tag "$DIST_TAG" '.[$tag] // empty' 2> /dev/null || true
 }
 
-verified=false
-live_tag=""
+# Keep the previous last probe at 381s (3 + 6 + ... + 192). Count slow
+# reads against that budget, and never sleep after the final probe.
+deadline=$((SECONDS + 381))
 delay=3
-for attempt in 1 2 3 4 5 6 7 8; do
+attempt=0
+while true; do
+  attempt=$((attempt + 1))
   live_tag="$(read_dist_tag)"
+  echo "attempt ${attempt}: ${DIST_TAG} -> ${live_tag:-(none)}"
   if [ "$live_tag" = "$pkg_version" ]; then
-    echo "attempt ${attempt}/8: ${DIST_TAG} -> ${pkg_version}"
-    verified=true
+    echo "::notice title=npm package published::${pkg_name}@${pkg_version} is live on ${REGISTRY} (${DIST_TAG}, ${file_count} files, ${size_kb} KB)"
+    write_summary "published - ${file_count} files, ${size_kb} KB"
+    exit 0
+  fi
+  remaining=$((deadline - SECONDS))
+  if [ "$remaining" -le 0 ]; then
     break
   fi
-  echo "attempt ${attempt}/8: ${DIST_TAG} -> ${live_tag:-(none)}, waiting ${delay}s for the registry to catch up..."
+  if [ "$delay" -gt "$remaining" ]; then
+    delay=$remaining
+  fi
+  echo "Waiting ${delay}s for the registry to catch up..."
   sleep "$delay"
-  delay=$((delay * 2))
+  if [ "$delay" -lt 12 ]; then
+    delay=$((delay * 2))
+  fi
 done
-
-echo "::notice title=npm package published::${pkg_name}@${pkg_version} is live on ${REGISTRY} (${DIST_TAG}, ${file_count} files, ${size_kb} KB)"
 
 # The publish itself succeeded, and npm versions are immutable, so a slow
 # dist-tag read must not fail the job - that would block the release steps that
 # follow for a package that is already on the registry. Warn instead.
-if [ "$verified" != true ]; then
-  echo "::warning title=npm dist-tag unconfirmed::${pkg_name}@${pkg_version} published, but '${DIST_TAG}' still reads ${live_tag:-(none)} after 8 attempts - the registry is usually just slow. Check with 'npm view ${pkg_name}@${DIST_TAG} version', and only if it is wrong run 'npm dist-tag add ${pkg_name}@${pkg_version} ${DIST_TAG}'"
-  write_summary "published - ${file_count} files, ${size_kb} KB (dist-tag \`${DIST_TAG}\` unconfirmed)"
-  exit 0
-fi
-
-write_summary "published - ${file_count} files, ${size_kb} KB"
+echo "::warning title=npm dist-tag unconfirmed::${pkg_name}@${pkg_version} published, but '${DIST_TAG}' still reads ${live_tag:-(none)} after ${attempt} attempts - the registry is usually just slow. Check with 'npm view ${pkg_name}@${DIST_TAG} version', and only if it is wrong run 'npm dist-tag add ${pkg_name}@${pkg_version} ${DIST_TAG}'"
+write_summary "published - ${file_count} files, ${size_kb} KB (dist-tag \`${DIST_TAG}\` unconfirmed)"

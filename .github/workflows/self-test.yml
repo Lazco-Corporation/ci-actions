@@ -277,6 +277,9 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Verify dist-tag polling with a simulated registry
+        run: bash fixtures/npm-publish-poll.sh
+
       - name: dry run packs and validates
         id: dry
         uses: ./npm-publish
